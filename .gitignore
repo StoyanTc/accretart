@@ -1,0 +1,12 @@
+# Rust build artifacts
+**/target/
+# Libraries do not commit a lockfile. Commit it once a binary crate (accretart-api) joins the
+# workspace, so that builds of the server are reproducible.
+**/Cargo.lock
+
+# Editors and OS files
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

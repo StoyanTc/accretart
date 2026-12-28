@@ -1,0 +1,16 @@
+[package]
+name = "accretart"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Embeddable runtime for accreta: concurrent ingestion, worker-local aggregation, watermarks, period close and snapshot publishing"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/StoyanTc/accretart"
+readme = "README.md"
+keywords = ["aggregation", "time-series", "metrics", "runtime", "watermark"]
+
+[dependencies]
+accreta.workspace = true
+arc-swap = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+thiserror = "2"
