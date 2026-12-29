@@ -66,6 +66,8 @@ Runnable programs are in [`accretart/examples`](accretart/examples):
 | `governor` | future skew, the value limit and the group budget, each against its failure |
 | `flush` | read your own writes: data is invisible until `flush`, then everything is there |
 | `key_sharded` | round-robin against key-sharded routing, with an even and a skewed load |
+| `persistence` | a restart that gets its data back, and re-announces the periods that had closed |
+| `custom_persistence` | writing your own persistence backend (two small traits) |
 
 ```sh
 cargo run --example basic
@@ -112,9 +114,35 @@ refresh rather than keeping one as a cache.
 Shut the runtime down when the end of the input is the point (it reports the last open periods as
 closed), not in order to read.
 
+## Surviving restarts
+
+```rust
+let log = FileLog::new("data/accretart")?;                 // a directory of segment files
+let (builder, updates) = Runtime::builder(schema)
+    .persistence(log)
+    .with_subscription();                                  // subscribe BEFORE build: see below
+let runtime = builder.build()?;                            // replays earlier runs, then returns
+
+runtime.flush()?;                                          // the durability point
+```
+
+Each worker appends every batch it admits to a log before folding it. On the next start the
+runtime replays those logs through the normal pipeline, so `build` returns with the state already
+restored, and one update announces every period the replayed data closed. Subscribe *before*
+`build`, because recovery happens inside it.
+
+- `submit` returning `Ok` means queued, not on disk. `flush()` is what makes data durable; check
+  its result, because it reports a log that could not be written.
+- accreta cannot yet serialise aggregate state, so the **input** is logged, not the state. The log
+  only grows, and recovery time grows with it. `docs/persistence.md` says what that means and what
+  a checkpoint would need from accreta.
+- The seam is two traits (`Persistence`, `LogWriter`), so other backends plug in without touching
+  the core; `custom_persistence` shows one.
+
 See [`docs/watermarks-and-period-close.md`](docs/watermarks-and-period-close.md) for how periods
 are closed, [`docs/memory-governor.md`](docs/memory-governor.md) for limits and budgets,
 [`docs/flush-and-routing.md`](docs/flush-and-routing.md) for `flush` and the partitioners,
+[`docs/persistence.md`](docs/persistence.md) for the log and recovery,
 [`CHANGELOG.md`](CHANGELOG.md) for what exists, and
 [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a PR.
 

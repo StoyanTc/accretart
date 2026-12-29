@@ -9,6 +9,8 @@ pub(crate) struct Barrier {
     remaining: AtomicUsize,
     done: Mutex<bool>,
     signal: Condvar,
+    /// The first failure any party reported, such as a log that could not be synced.
+    error: Mutex<Option<String>>,
 }
 
 impl Barrier {
@@ -17,7 +19,21 @@ impl Barrier {
             remaining: AtomicUsize::new(parties),
             done: Mutex::new(false),
             signal: Condvar::new(),
+            error: Mutex::new(None),
         }
+    }
+
+    /// Record a failure; the first one wins.
+    pub(crate) fn fail(&self, message: String) {
+        self.error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(message);
+    }
+
+    /// The first failure reported, if any.
+    pub(crate) fn error(&self) -> Option<String> {
+        self.error.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Record one party's arrival. `true` for the last one.

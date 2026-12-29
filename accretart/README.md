@@ -19,8 +19,11 @@ An embeddable runtime for [accreta](https://crates.io/crates/accreta).
 - `Runtime::flush()` makes everything submitted so far visible; `KeySharded` keeps each series on
   one worker, `RoundRobin` spreads whole batches.
 
+- `persistence(FileLog::new(dir)?)` logs what the workers ingest and replays it on the next start;
+  `flush()` is the durability point. accreta cannot yet write state out, so the input is logged.
+
 Examples are in [`examples/`](examples): `basic`, `multi_producer`, `period_close`, `governor`,
-`flush`, `key_sharded`.
+`flush`, `key_sharded`, `persistence`, `custom_persistence`.
 Run one with `cargo run --example basic`.
 
 See the [crate documentation](https://docs.rs/accretart) for an example and the

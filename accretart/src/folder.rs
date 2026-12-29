@@ -89,6 +89,9 @@ const RESTORE_NUM: usize = 4;
 const RESTORE_DEN: usize = 5;
 
 pub(crate) struct FolderShared {
+    /// While the log is being replayed the folder publishes snapshots but announces nothing and
+    /// leaves the watermark alone; the flush that ends recovery announces everything at once.
+    pub recovering: Arc<AtomicBool>,
     pub snapshot: Arc<ArcSwap<RollupSnapshot>>,
     pub counters: Arc<FolderCounters>,
     pub subscribers: Arc<Subscribers>,
@@ -202,6 +205,9 @@ impl Folder {
             self.unpublished = false;
         }
         self.govern();
+        if self.shared.recovering.load(Relaxed) {
+            return;
+        }
         let snapshot = self.shared.snapshot.load_full();
 
         let old = self.closed_through;

@@ -23,7 +23,8 @@ use crate::folder::{
 };
 use crate::guard::{CardinalityPolicy, Guard, LocalGuard};
 use crate::partition::{Granularity, Partitioner, RoundRobin};
-use crate::period::Subscription;
+use crate::period::{PeriodUpdate, Subscription};
+use crate::persistence::{LogWriter, Persistence, PersistenceError, decode_record};
 use crate::stats::{RuntimeStats, WorkerStats};
 use crate::worker::{Admission, Msg, ToFolder, WorkerCounters, WorkerSetup, worker_loop};
 
@@ -36,6 +37,13 @@ struct SubmitCounters {
     dropped_samples: AtomicU64,
 }
 
+#[derive(Default)]
+struct RecoveryCounters {
+    batches: AtomicU64,
+    samples: AtomicU64,
+    torn_tails: AtomicU64,
+}
+
 struct Shared {
     senders: Vec<mpsc::SyncSender<Msg>>,
     partitioner: Box<dyn Partitioner>,
@@ -44,6 +52,7 @@ struct Shared {
     submit: SubmitCounters,
     workers: Vec<Arc<WorkerCounters>>,
     folder: Arc<FolderCounters>,
+    recovery: RecoveryCounters,
 }
 
 impl Shared {
@@ -62,6 +71,9 @@ impl Shared {
             shed_tier: self.folder.shed_tier.load(Relaxed),
             sheds: self.folder.sheds.load(Relaxed),
             under_pressure: self.folder.pressure.load(Relaxed),
+            recovered_batches: self.recovery.batches.load(Relaxed),
+            recovered_samples: self.recovery.samples.load(Relaxed),
+            recovered_torn_tails: self.recovery.torn_tails.load(Relaxed),
             ..RuntimeStats::default()
         };
         for w in &self.workers {
@@ -73,6 +85,9 @@ impl Shared {
             s.future_rejected += w.future_rejected.load(Relaxed);
             s.cardinality_rejected += w.cardinality_rejected.load(Relaxed);
             s.cardinality_overflowed += w.cardinality_overflowed.load(Relaxed);
+            s.persisted_records += w.persisted_records.load(Relaxed);
+            s.persisted_samples += w.persisted_samples.load(Relaxed);
+            s.persistence_errors += w.persistence_errors.load(Relaxed);
         }
         s
     }
@@ -86,7 +101,7 @@ pub struct Producer {
 
 fn take_batch(msg: Msg) -> Batch {
     match msg {
-        Msg::Batch(b) => b,
+        Msg::Batch(b) | Msg::Recover(b) => b,
         Msg::Flush(_) | Msg::Stop => Batch::new(),
     }
 }
@@ -118,6 +133,31 @@ impl Producer {
         }
         let index = s.partitioner.select(workers) % workers;
         self.dispatch(index, batch)
+    }
+
+    /// Queue a batch replayed from the log. It blocks rather than refusing, is not logged again,
+    /// and returns `false` only if a worker has stopped.
+    fn submit_recovered(&self, batch: Batch) -> bool {
+        let s = &*self.shared;
+        let workers = s.senders.len();
+        let parts: Vec<(usize, Batch)> =
+            if workers > 1 && s.partitioner.granularity() == Granularity::Sample {
+                let mut parts: Vec<Batch> = (0..workers).map(|_| Batch::new()).collect();
+                for observation in batch.samples {
+                    let index = s.partitioner.shard(&observation, workers) % workers;
+                    parts[index].samples.push(observation);
+                }
+                parts
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, part)| !part.is_empty())
+                    .collect()
+            } else {
+                vec![(s.partitioner.select(workers) % workers, batch)]
+            };
+        parts
+            .into_iter()
+            .all(|(index, part)| s.senders[index].send(Msg::Recover(part)).is_ok())
     }
 
     fn submit_sharded(&self, batch: Batch, workers: usize) -> Result<(), SubmitError> {
@@ -193,6 +233,8 @@ pub struct RuntimeBuilder {
     schema: Schema,
     config: Config,
     partitioner: Option<Box<dyn Partitioner>>,
+    persistence: Option<Arc<dyn Persistence>>,
+    pre_subscribers: Vec<mpsc::SyncSender<PeriodUpdate>>,
 }
 
 impl RuntimeBuilder {
@@ -244,6 +286,69 @@ impl RuntimeBuilder {
     pub fn retention(mut self, retention: Retention) -> Self {
         self.config.retention = retention;
         self
+    }
+
+    /// Keep a log of what the workers ingest, and replay the log from earlier runs before
+    /// [`build`](Self::build) returns.
+    ///
+    /// Each worker appends every batch it admits to its own log before folding it. On the next
+    /// start the runtime reads those logs back through the normal pipeline, so the state is
+    /// rebuilt. The log is the *input*: accreta cannot write aggregate state out yet. See
+    /// [`FileLog`](crate::FileLog) for the bundled backend and `docs/persistence.md` for what is
+    /// and is not guaranteed. In short: [`Runtime::flush`] is the durability point, and the log
+    /// grows without bound.
+    ///
+    /// Recovery needs the same schema. Replayed samples are not logged a second time, so
+    /// restarting repeatedly does not duplicate data. The worker count and the partitioner may
+    /// change between runs.
+    ///
+    /// ```
+    /// use accreta::aggregate_set::Schema;
+    /// use accreta::aggregates::Sum;
+    /// use accretart::{Batch, MemoryLog, Runtime};
+    /// use chrono::{TimeZone, Utc};
+    ///
+    /// let mut builder = Schema::builder();
+    /// builder.dimension("host").measure("value").with::<Sum<f64>>();
+    /// let schema = builder.build().unwrap();
+    /// let t0 = Utc.with_ymd_and_hms(2026, 3, 15, 10, 0, 0).unwrap();
+    ///
+    /// // First run: write something and make it durable.
+    /// let log = MemoryLog::new();
+    /// let runtime = Runtime::builder(schema.clone())
+    ///     .persistence(log.clone())
+    ///     .build()
+    ///     .unwrap();
+    /// let mut batch = Batch::new();
+    /// batch.push(t0, [1.0], ["web-1"]);
+    /// batch.push(t0, [2.0], ["web-1"]);
+    /// runtime.producer().submit(batch).unwrap();
+    /// runtime.flush().unwrap(); // durable from here on
+    /// drop(runtime);
+    ///
+    /// // Second run, from the same log: the state is back before `build` returns.
+    /// let restarted = Runtime::builder(schema).persistence(log).build().unwrap();
+    /// assert_eq!(restarted.stats().recovered_samples, 2);
+    /// ```
+    pub fn persistence(mut self, persistence: impl Persistence) -> Self {
+        self.persistence = Some(Arc::new(persistence));
+        self
+    }
+
+    /// Subscribe before the runtime exists, so that periods which closed during recovery are
+    /// announced to you.
+    ///
+    /// A subscription made with [`Runtime::subscribe`] only sees what happens afterwards, and
+    /// recovery happens inside [`build`](Self::build). During recovery nothing is announced; when
+    /// it ends, one update lists every period the replayed data closed. Consumers that key on
+    /// the period (as they should: a period's identity is stable) can treat it as a repeat of
+    /// what they saw before the restart.
+    ///
+    /// Call after [`subscription_capacity`](Self::subscription_capacity) if you set it.
+    pub fn with_subscription(mut self) -> (Self, Subscription) {
+        let (tx, rx) = mpsc::sync_channel(self.config.subscription_capacity.max(1));
+        self.pre_subscribers.push(tx);
+        (self, Subscription { rx })
     }
 
     /// Replace the default [`RoundRobin`] partitioner.
@@ -365,6 +470,8 @@ impl RuntimeBuilder {
             schema,
             config,
             partitioner,
+            persistence,
+            pre_subscribers,
         } = self;
         if config.workers == 0 {
             return Err(BuildError::ZeroWorkers);
@@ -409,11 +516,26 @@ impl RuntimeBuilder {
             None
         };
 
+        let mut writers: Vec<Option<Box<dyn LogWriter>>> = Vec::with_capacity(config.workers);
+        for worker in 0..config.workers {
+            writers.push(match &persistence {
+                Some(p) => Some(
+                    p.open_writer(worker, &schema)
+                        .map_err(BuildError::Persistence)?,
+                ),
+                None => None,
+            });
+        }
+
         let snapshot = Arc::new(ArcSwap::from_pointee(
             RollupEngine::merging_with_retention(schema.clone(), config.retention).snapshot(),
         ));
         let counters = Arc::new(FolderCounters::default());
         let subscribers = Arc::new(Subscribers::default());
+        for tx in pre_subscribers {
+            subscribers.add(tx);
+        }
+        let recovering = Arc::new(AtomicBool::new(persistence.is_some()));
         let watermark = Arc::new(AtomicI64::new(NO_WATERMARK));
         let (sealed_tx, sealed_rx) = mpsc::sync_channel::<ToFolder>(config.folder_queue_capacity);
 
@@ -436,6 +558,7 @@ impl RuntimeBuilder {
             submit: SubmitCounters::default(),
             workers: worker_counters,
             folder: counters.clone(),
+            recovery: RecoveryCounters::default(),
         });
 
         let mut runtime = Runtime {
@@ -449,7 +572,7 @@ impl RuntimeBuilder {
         };
 
         let touch_level = config.close_levels.iter().min().copied();
-        for (i, (rx, c)) in worker_args.into_iter().enumerate() {
+        for (i, ((rx, c), log)) in worker_args.into_iter().zip(writers).enumerate() {
             let engine = Engine::with_retention(schema.clone(), config.engine_retention);
             let tx = sealed_tx.clone();
             let interval = config.seal_interval;
@@ -472,12 +595,14 @@ impl RuntimeBuilder {
                         seal_interval: interval,
                         touch_level,
                         admission,
+                        log,
                     })
                 })?;
             runtime.workers.push(handle);
         }
         drop(sealed_tx);
 
+        let recovery_schema = schema.clone();
         let folder_cfg = FolderConfig {
             schema,
             retention: config.retention,
@@ -495,6 +620,7 @@ impl RuntimeBuilder {
             guard,
         };
         let folder_shared = FolderShared {
+            recovering: recovering.clone(),
             snapshot,
             counters,
             subscribers,
@@ -505,6 +631,9 @@ impl RuntimeBuilder {
                 .name("accretart-folder".into())
                 .spawn(move || folder_loop(folder_cfg, folder_shared, sealed_rx))?,
         );
+        if let Some(persistence) = persistence {
+            runtime.recover(&*persistence, &recovery_schema, &recovering)?;
+        }
         Ok(runtime)
     }
 }
@@ -546,6 +675,8 @@ impl Runtime {
             schema,
             config: Config::defaults(),
             partitioner: None,
+            persistence: None,
+            pre_subscribers: Vec::new(),
         }
     }
 
@@ -620,6 +751,36 @@ impl Runtime {
         let (tx, rx) = mpsc::sync_channel(capacity.max(1));
         self.subscribers.add(tx);
         Subscription { rx }
+    }
+
+    /// Replay the log from earlier runs through the pipeline, then flush so that the state is
+    /// published and the periods it closed are announced in one update.
+    fn recover(
+        &self,
+        persistence: &dyn Persistence,
+        schema: &Schema,
+        recovering: &AtomicBool,
+    ) -> Result<(), BuildError> {
+        let producer = self.producer();
+        let counters = &self.shared.recovery;
+        let outcome = persistence.replay(schema, &mut |bytes| {
+            let batch = decode_record(bytes)?;
+            counters.batches.fetch_add(1, Relaxed);
+            counters.samples.fetch_add(batch.len() as u64, Relaxed);
+            if producer.submit_recovered(batch) {
+                Ok(())
+            } else {
+                Err(PersistenceError::Other(
+                    "a runtime thread stopped during recovery".into(),
+                ))
+            }
+        });
+        // Whatever happened, recovery is over: let the folder announce again.
+        recovering.store(false, Release);
+        let report = outcome.map_err(BuildError::Recovery)?;
+        counters.torn_tails.store(report.torn_tails, Relaxed);
+        self.flush()
+            .map_err(|e| BuildError::Recovery(PersistenceError::Other(e.to_string())))
     }
 
     /// Current counters.
@@ -723,7 +884,10 @@ impl Runtime {
         let deadline = timeout.map(|t| Instant::now() + t);
         loop {
             if barrier.wait(Duration::from_millis(20)) {
-                return Ok(());
+                return match barrier.error() {
+                    Some(message) => Err(FlushError::Persistence(message)),
+                    None => Ok(()),
+                };
             }
             if self.workers.iter().any(|w| w.is_finished())
                 || self.folder.as_ref().is_some_and(|f| f.is_finished())

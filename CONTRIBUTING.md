@@ -73,6 +73,10 @@ The runtime is multi-threaded, so tests have to be deterministic without being s
 - Changes to `flush` or routing need tests in `tests/flush.rs` or `tests/routing.rs` and an update
   to `docs/flush-and-routing.md`. A new `Partitioner` behavior needs a test that every submitted
   sample is still accounted for, including under `OverloadPolicy::Reject`.
+- The record format and the `FileLog` segment format are persisted data. Never change what an
+  existing version means: add a new version, keep reading the old one, and add a test that reads
+  bytes written by the old version. Changes to persistence need tests in
+  `tests/persistence.rs` and an update to `docs/persistence.md`.
 - Changes to limits, budgets or input validation need a test in `tests/governor.rs` and an update
   to `docs/memory-governor.md`. Every submitted sample must stay accounted for: add any new
   outcome to the invariant in those tests.

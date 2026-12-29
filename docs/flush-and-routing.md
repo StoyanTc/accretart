@@ -20,6 +20,10 @@ called* has been ingested, folded and published:
 
 Batches submitted while the flush is running may or may not be included.
 
+With persistence configured, `flush` is also the **durability point**: it syncs every worker's
+log before returning, and returns `FlushError::Persistence` if a log could not be written or
+synced. See `docs/persistence.md`.
+
 ### What it does not do
 
 It is a barrier, not a shutdown. Nothing is closed by end of input, the watermark follows its usual

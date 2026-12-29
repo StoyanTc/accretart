@@ -53,6 +53,20 @@ pub struct RuntimeStats {
     /// `true` while the budget is exceeded even with every shed tier applied, so new dimension
     /// values are being refused.
     pub under_pressure: bool,
+    /// Records (admitted batches) workers have appended to the log.
+    pub persisted_records: u64,
+    /// Observations in those records.
+    pub persisted_samples: u64,
+    /// Appends or syncs that failed. Ingestion carries on, but those observations may not be
+    /// durable. See [`FlushError::Persistence`](crate::FlushError::Persistence).
+    pub persistence_errors: u64,
+    /// Records read back from the log at startup.
+    pub recovered_batches: u64,
+    /// Observations in the recovered records. They are folded like submitted ones, so with
+    /// persistence every observation is accounted for once in `submitted_samples + recovered_samples`.
+    pub recovered_samples: u64,
+    /// Logs whose final write was incomplete and was ignored during recovery.
+    pub recovered_torn_tails: u64,
 }
 
 /// One worker's counters, from [`Runtime::worker_stats`](crate::Runtime::worker_stats).

@@ -56,6 +56,19 @@ First release will be 0.1.0.
 - **Per-worker counters.** `Runtime::worker_stats` returns a `WorkerStats` per worker, to see how
   evenly a partitioner spreads the load. `Observation` gained `dimensions()` and `measures()` for
   custom partitioners.
+- **Persistence seam.** `Persistence` (opens a `LogWriter` per worker and replays earlier runs)
+  and `LogWriter` (one worker's append-only log), both over opaque byte records in a versioned
+  format that accretart owns. Workers log what they *admit*, before folding it; `build` replays
+  earlier runs through the normal pipeline, so the state is back when it returns. Replayed
+  batches are not logged again, so restarts do not duplicate data. `Runtime::flush` is the
+  durability point and returns `FlushError::Persistence` if a log failed. Counters:
+  `persisted_records`, `persisted_samples`, `persistence_errors`, `recovered_batches`,
+  `recovered_samples`, `recovered_torn_tails`.
+- **`FileLog`.** Segment files with a CRC on every record, a schema check in each header, new
+  files for every run, and tolerance for a torn final write. `SyncPolicy::{OnFlush, Interval,
+  EveryRecord}`. `MemoryLog` is the in-memory reference backend.
+- **`RuntimeBuilder::with_subscription`** subscribes before the build, so periods closed during
+  recovery are announced (once, when recovery ends).
 - **Continuous integration.** GitHub Actions: tests on Linux and Windows, an MSRV (1.89) check,
   clippy and rustfmt, and rustdoc with warnings denied. Dependabot for Cargo and Actions.
 - **Examples.** `basic`, `multi_producer`, `period_close`, `governor`, `flush` and `key_sharded`
@@ -76,6 +89,8 @@ First release will be 0.1.0.
   (`engine_retention`) are not governed. See `docs/memory-governor.md`.
 - Snapshots published to subscribers are pinned until the subscriber reads them; a subscriber
   that stops reading eventually stalls the pipeline.
+- Persistence logs the input, not aggregate state, because accreta cannot serialise state yet. The
+  log is never compacted and recovery replays all of it. One process per log directory.
 - `KeySharded` cannot spread one hot series over several workers, and a quiet shard holds the
   watermark back until `idle_timeout`. The worker count is part of the mapping.
 - `flush` waits behind queued data and behind a full subscription channel; use `flush_timeout`

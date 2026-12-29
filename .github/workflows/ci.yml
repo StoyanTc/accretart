@@ -32,6 +32,8 @@ jobs:
       - run: cargo run -p accretart --example flush
       - run: cargo run -p accretart --example governor
       - run: cargo run -p accretart --example key_sharded
+      - run: cargo run -p accretart --example persistence
+      - run: cargo run -p accretart --example custom_persistence
       - run: cargo run -p accretart --example period_close
 
   msrv:

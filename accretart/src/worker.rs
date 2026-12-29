@@ -10,13 +10,17 @@ use accreta::{BucketLevel, Engine, IngestOutcome, SealedBatch};
 use chrono::{DateTime, Utc};
 
 use crate::barrier::Barrier;
-use crate::batch::Batch;
+use crate::batch::{Batch, Observation};
 use crate::clock::Clock;
 use crate::guard::{Check, LocalGuard};
+use crate::persistence::{LogWriter, encode_record};
 
 pub(crate) enum Msg {
     Batch(Batch),
-    /// Seal everything ingested so far and pass the barrier on to the folder.
+    /// A batch replayed from the log at startup: folded like any other, but not logged again and
+    /// not subject to the future-skew check.
+    Recover(Batch),
+    /// Seal everything ingested so far, sync the log, and pass the barrier on to the folder.
     Flush(Arc<Barrier>),
     Stop,
 }
@@ -49,6 +53,9 @@ pub(crate) struct WorkerCounters {
     pub future_rejected: AtomicU64,
     pub cardinality_rejected: AtomicU64,
     pub cardinality_overflowed: AtomicU64,
+    pub persisted_records: AtomicU64,
+    pub persisted_samples: AtomicU64,
+    pub persistence_errors: AtomicU64,
 }
 
 /// The checks a sample passes before it reaches the engine.
@@ -56,6 +63,14 @@ pub(crate) struct Admission {
     pub guard: Option<LocalGuard>,
     pub clock: Arc<dyn Clock>,
     pub max_future_skew: Option<chrono::Duration>,
+}
+
+impl Admission {
+    /// The latest timestamp that is not too far ahead of the wall clock, if the check is on.
+    fn future_limit(&self) -> Option<DateTime<Utc>> {
+        self.max_future_skew
+            .and_then(|skew| self.clock.utc_now().checked_add_signed(skew))
+    }
 }
 
 /// Tracks event-time progress and which periods the pending contributions touch.
@@ -98,82 +113,6 @@ impl Tracker {
     }
 }
 
-fn ingest_batch(
-    engine: &mut Engine,
-    tracker: &mut Tracker,
-    counters: &WorkerCounters,
-    admission: &mut Admission,
-    batch: Batch,
-) -> usize {
-    // One clock reading per batch keeps the future-skew check to a comparison per sample.
-    let future_limit = admission
-        .max_future_skew
-        .and_then(|skew| admission.clock.utc_now().checked_add_signed(skew));
-    let mut ingested = 0;
-    for mut o in batch.samples {
-        let ts = o.timestamp;
-        if future_limit.is_some_and(|limit| ts > limit) {
-            counters.future_rejected.fetch_add(1, Relaxed);
-            continue;
-        }
-        if let Some(guard) = admission.guard.as_mut() {
-            match guard.check(&mut o.dimensions) {
-                Check::Pass => {}
-                Check::Overflowed => {
-                    counters.cardinality_overflowed.fetch_add(1, Relaxed);
-                }
-                Check::Rejected => {
-                    counters.cardinality_rejected.fetch_add(1, Relaxed);
-                    continue;
-                }
-            }
-        }
-        match engine.ingest_with_outcome(ts, o.measures, o.dimensions.iter()) {
-            Ok(IngestOutcome::Dropped) => {}
-            Ok(_) => {
-                ingested += 1;
-                tracker.observe(ts);
-            }
-            Err(_) => {
-                counters.malformed.fetch_add(1, Relaxed);
-            }
-        }
-    }
-    ingested
-}
-
-fn seal_and_send(
-    index: usize,
-    engine: &mut Engine,
-    tracker: &mut Tracker,
-    pending: &mut usize,
-    tx: &SyncSender<ToFolder>,
-    counters: &WorkerCounters,
-) -> bool {
-    let stats = engine.stats();
-    counters.applied.store(stats.applied, Relaxed);
-    counters.late_folded.store(stats.late_folded, Relaxed);
-    counters.expired.store(stats.dropped, Relaxed);
-    if *pending == 0 {
-        return true;
-    }
-    // Every sealed batch must reach the folder: sequence numbers have to stay consecutive.
-    let batch = engine.seal();
-    *pending = 0;
-    engine.prune();
-    counters.sealed.fetch_add(1, Relaxed);
-    let Some(progress) = tracker.progress else {
-        return true;
-    };
-    let sealed = Sealed {
-        worker: index,
-        batch,
-        progress,
-        touched: tracker.take_touched(),
-    };
-    tx.send(ToFolder::Sealed(sealed)).is_ok()
-}
-
 /// Everything a worker thread needs, bundled so the thread entry point takes one argument.
 pub(crate) struct WorkerSetup {
     pub index: usize,
@@ -184,44 +123,203 @@ pub(crate) struct WorkerSetup {
     pub seal_interval: Duration,
     pub touch_level: Option<BucketLevel>,
     pub admission: Admission,
+    pub log: Option<Box<dyn LogWriter>>,
+}
+
+struct Worker {
+    index: usize,
+    engine: Engine,
+    tracker: Tracker,
+    counters: Arc<WorkerCounters>,
+    admission: Admission,
+    log: Option<Box<dyn LogWriter>>,
+    /// Scratch space for encoding a record, reused between batches.
+    buffer: Vec<u8>,
+    /// Observations ingested since the last seal.
+    pending: usize,
+    /// The first log failure since the last flush, reported to whoever flushes next.
+    log_error: Option<String>,
+}
+
+/// Apply the future-skew and value-limit checks. `false` means the sample was refused.
+fn admit(
+    admission: &mut Admission,
+    counters: &WorkerCounters,
+    o: &mut Observation,
+    future_limit: Option<DateTime<Utc>>,
+) -> bool {
+    if future_limit.is_some_and(|limit| o.timestamp > limit) {
+        counters.future_rejected.fetch_add(1, Relaxed);
+        return false;
+    }
+    if let Some(guard) = admission.guard.as_mut() {
+        match guard.check(&mut o.dimensions) {
+            Check::Pass => {}
+            Check::Overflowed => {
+                counters.cardinality_overflowed.fetch_add(1, Relaxed);
+            }
+            Check::Rejected => {
+                counters.cardinality_rejected.fetch_add(1, Relaxed);
+                return false;
+            }
+        }
+    }
+    true
+}
+
+impl Worker {
+    /// Ingest a batch. A `live` batch is logged (when a log is configured) between admission and
+    /// ingestion, so the log holds exactly what the state is built from. A recovered batch comes
+    /// from the log and is not logged again.
+    fn handle(&mut self, batch: Batch, live: bool) {
+        let future_limit = if live {
+            self.admission.future_limit()
+        } else {
+            None
+        };
+        if live && self.log.is_some() {
+            let mut kept = Vec::with_capacity(batch.samples.len());
+            for mut o in batch.samples {
+                if admit(&mut self.admission, &self.counters, &mut o, future_limit) {
+                    kept.push(o);
+                }
+            }
+            self.append(&kept);
+            for o in kept {
+                self.ingest(o);
+            }
+        } else {
+            for mut o in batch.samples {
+                if admit(&mut self.admission, &self.counters, &mut o, future_limit) {
+                    self.ingest(o);
+                }
+            }
+        }
+    }
+
+    fn ingest(&mut self, o: Observation) {
+        let ts = o.timestamp;
+        match self
+            .engine
+            .ingest_with_outcome(ts, o.measures, o.dimensions.iter())
+        {
+            Ok(IngestOutcome::Dropped) => {}
+            Ok(_) => {
+                self.pending += 1;
+                self.tracker.observe(ts);
+            }
+            Err(_) => {
+                self.counters.malformed.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    /// Write one record to the log. A failure is counted and remembered, but ingestion goes on:
+    /// the log is a safety net, and losing it should not stop the data.
+    fn append(&mut self, kept: &[Observation]) {
+        if kept.is_empty() {
+            return;
+        }
+        let Some(log) = self.log.as_mut() else { return };
+        let result = encode_record(kept, &mut self.buffer).and_then(|()| log.append(&self.buffer));
+        match result {
+            Ok(()) => {
+                self.counters.persisted_records.fetch_add(1, Relaxed);
+                self.counters
+                    .persisted_samples
+                    .fetch_add(kept.len() as u64, Relaxed);
+            }
+            Err(e) => {
+                self.counters.persistence_errors.fetch_add(1, Relaxed);
+                self.log_error.get_or_insert_with(|| e.to_string());
+            }
+        }
+    }
+
+    /// Sync the log and return the first problem since the last time this was asked.
+    fn sync_log(&mut self) -> Option<String> {
+        let mut problem = self.log_error.take();
+        if let Some(log) = self.log.as_mut()
+            && let Err(e) = log.sync()
+        {
+            self.counters.persistence_errors.fetch_add(1, Relaxed);
+            problem.get_or_insert_with(|| e.to_string());
+        }
+        problem
+    }
+
+    fn seal_and_send(&mut self, tx: &SyncSender<ToFolder>) -> bool {
+        let stats = self.engine.stats();
+        self.counters.applied.store(stats.applied, Relaxed);
+        self.counters.late_folded.store(stats.late_folded, Relaxed);
+        self.counters.expired.store(stats.dropped, Relaxed);
+        if self.pending == 0 {
+            return true;
+        }
+        // Every sealed batch must reach the folder: sequence numbers have to stay consecutive.
+        let batch = self.engine.seal();
+        self.pending = 0;
+        self.engine.prune();
+        self.counters.sealed.fetch_add(1, Relaxed);
+        let Some(progress) = self.tracker.progress else {
+            return true;
+        };
+        let sealed = Sealed {
+            worker: self.index,
+            batch,
+            progress,
+            touched: self.tracker.take_touched(),
+        };
+        tx.send(ToFolder::Sealed(sealed)).is_ok()
+    }
+
+    /// Seal, make the log durable, and pass `barrier` to the folder, marking it failed if the log
+    /// could not be written or synced.
+    fn answer_flush(&mut self, tx: &SyncSender<ToFolder>, barrier: Arc<Barrier>) -> bool {
+        if !self.seal_and_send(tx) {
+            return false;
+        }
+        if let Some(problem) = self.sync_log() {
+            barrier.fail(problem);
+        }
+        tx.send(ToFolder::Barrier(barrier)).is_ok()
+    }
 }
 
 pub(crate) fn worker_loop(setup: WorkerSetup) {
     let WorkerSetup {
         index,
-        mut engine,
+        engine,
         rx,
         tx,
         counters,
         seal_interval,
         touch_level,
-        mut admission,
+        admission,
+        log,
     } = setup;
-    let mut tracker = Tracker::new(touch_level);
-    let mut pending = 0usize;
+    let mut worker = Worker {
+        index,
+        engine,
+        tracker: Tracker::new(touch_level),
+        counters,
+        admission,
+        log,
+        buffer: Vec::new(),
+        pending: 0,
+        log_error: None,
+    };
     let mut last_seal = Instant::now();
     loop {
         let wait = seal_interval.saturating_sub(last_seal.elapsed());
         match rx.recv_timeout(wait) {
-            Ok(Msg::Batch(batch)) => {
-                pending +=
-                    ingest_batch(&mut engine, &mut tracker, &counters, &mut admission, batch);
-            }
+            Ok(Msg::Batch(batch)) => worker.handle(batch, true),
+            Ok(Msg::Recover(batch)) => worker.handle(batch, false),
             Ok(Msg::Flush(barrier)) => {
-                if !seal_and_send(
-                    index,
-                    &mut engine,
-                    &mut tracker,
-                    &mut pending,
-                    &tx,
-                    &counters,
-                ) {
+                if !worker.answer_flush(&tx, barrier) {
                     return;
                 }
                 last_seal = Instant::now();
-                if tx.send(ToFolder::Barrier(barrier)).is_err() {
-                    return;
-                }
             }
             Ok(Msg::Stop) => {
                 // Flushing and shutting down exclude each other, but answer a barrier that is
@@ -229,55 +327,35 @@ pub(crate) fn worker_loop(setup: WorkerSetup) {
                 let mut barriers = Vec::new();
                 while let Ok(msg) = rx.try_recv() {
                     match msg {
-                        Msg::Batch(batch) => {
-                            pending += ingest_batch(
-                                &mut engine,
-                                &mut tracker,
-                                &counters,
-                                &mut admission,
-                                batch,
-                            );
-                        }
+                        Msg::Batch(batch) => worker.handle(batch, true),
+                        Msg::Recover(batch) => worker.handle(batch, false),
                         Msg::Flush(barrier) => barriers.push(barrier),
                         Msg::Stop => {}
                     }
                 }
-                seal_and_send(
-                    index,
-                    &mut engine,
-                    &mut tracker,
-                    &mut pending,
-                    &tx,
-                    &counters,
-                );
+                worker.seal_and_send(&tx);
+                // Shutdown is a durability point too.
+                let problem = worker.sync_log();
                 for barrier in barriers {
+                    if let Some(problem) = &problem {
+                        barrier.fail(problem.clone());
+                    }
                     let _ = tx.send(ToFolder::Barrier(barrier));
                 }
                 return;
             }
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                worker.seal_and_send(&tx);
+                worker.sync_log();
+                return;
+            }
         }
         if last_seal.elapsed() >= seal_interval {
-            if !seal_and_send(
-                index,
-                &mut engine,
-                &mut tracker,
-                &mut pending,
-                &tx,
-                &counters,
-            ) {
+            if !worker.seal_and_send(&tx) {
                 return;
             }
             last_seal = Instant::now();
         }
     }
-    seal_and_send(
-        index,
-        &mut engine,
-        &mut tracker,
-        &mut pending,
-        &tx,
-        &counters,
-    );
 }

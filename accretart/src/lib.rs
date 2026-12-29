@@ -93,13 +93,23 @@
 //! assert_eq!(runtime.stats().cardinality_rejected, 1);
 //! ```
 //!
+//! ## Surviving restarts
+//!
+//! [`RuntimeBuilder::persistence`] makes each worker log what it ingests, and replays the log from
+//! earlier runs before [`build`](RuntimeBuilder::build) returns. accreta cannot yet write
+//! aggregate state out, so the *input* is what is logged; see `docs/persistence.md` for what that
+//! guarantees and what it does not. In short: [`Runtime::flush`] is the durability point,
+//! [`FileLog`] is the bundled file backend, [`MemoryLog`] is a reference implementation, and the
+//! log grows without bound.
+//!
 //! ## Examples
 //!
 //! Runnable programs live in the crate's `examples/` directory:
 //! `basic` (one thread, read totals at the end), `multi_producer` (concurrent producers and a
 //! reader polling snapshots, `-- sharded` for key-sharded routing), `period_close` (closed and
 //! revised periods), `governor` (the three safeguards above), `flush` (read your own writes) and
-//! `key_sharded` (how the two routing strategies spread load).
+//! `key_sharded` (how the two routing strategies spread load), `persistence` (a restart that
+//! gets its data back) and `custom_persistence` (writing a backend).
 //!
 //! ## Example
 //! ```
@@ -153,6 +163,7 @@ mod folder;
 mod guard;
 mod partition;
 mod period;
+mod persistence;
 mod runtime;
 mod stats;
 mod worker;
@@ -164,5 +175,8 @@ pub use error::{BuildError, FlushError, SubmitError};
 pub use guard::CardinalityPolicy;
 pub use partition::{Granularity, KeySharded, Partitioner, RoundRobin};
 pub use period::{CloseReason, Period, PeriodUpdate, Subscription};
+pub use persistence::{
+    FileLog, LogWriter, MemoryLog, Persistence, PersistenceError, ReplayReport, SyncPolicy,
+};
 pub use runtime::{Producer, Runtime, RuntimeBuilder, Shutdown};
 pub use stats::{RuntimeStats, WorkerStats};
